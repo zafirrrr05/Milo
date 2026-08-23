@@ -44,23 +44,23 @@ best suited to it.
 ## Architecture
 
 ```
-                 ┌─────────────────────┐
-                 │   Dashboard (web)    │
-                 └──────────┬───────────┘
+                  ┌─────────────────────┐
+                  │   Dashboard (web)   │
+                  └──────────┬──────────┘
                              │
                  ┌───────────▼───────────┐
-                 │   Agent orchestration  │   architect · coder · debug
-                 │        (cortex)        │   quick · explain · review
+                 │   Agent orchestration │   architect · coder · debug
+                 │        (cortex)       │   quick · explain · review
                  └───────────┬───────────┘
                              │  OpenAI-compatible API
                  ┌───────────▼───────────┐
-                 │   Rate limiter → Cache │
-                 │   → Device Registry    │   (orian)
-                 └──────┬──────────┬──────┘
+                 │  Rate limiter → Cache │
+                 │   → Device Registry   │   (orian)
+                 └──────┬──────────┬─────┘
                         │          │
                   ┌─────▼───┐  ┌───▼──────┐
                   │   CPU   │  │   GPU    │
-                  │ engine  │  │ (optional)│
+                  │ engine  │  │(optional)│
                   └─────────┘  └──────────┘
 ```
 
