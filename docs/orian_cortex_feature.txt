@@ -1,0 +1,703 @@
+================================================================================
+ORIAN + CORTEX — UNIFIED SYSTEM SPECIFICATION
+================================================================================
+
+STATUS: Design document. No merge code exists yet.
+OWNERSHIP: ORIAN — Zafir. CORTEX — Taitilchheda. Merge — joint.
+
+SOURCING NOTE (read this before using this doc for architecture diagrams):
+Every fact in PART 2 (Component Inventory) is verified directly against the
+actual source code of both repos, cloned and read line-by-line at:
+  ORIAN  — github.com/zafirrrr05/Orian     @ commit 8c821ce (2026-04-20)
+  CORTEX — github.com/Taitilchheda/Cortex  @ commit 0aa8ff3 (2026-03-22)
+Nothing in PART 2 is inferred from README prose or assumed from naming
+conventions — every class, function, route, and config value listed was read
+directly. If either repo has moved past these commits, re-verify before
+treating PART 2 as ground truth.
+
+PART 3 onward (Target Architecture, Connectivity Map, Data Flow, SLOs, Phases)
+is PROPOSED DESIGN, not existing fact. It is marked [NEW] throughout to keep
+that boundary explicit. SLO numbers are TARGETS, not measurements — nothing
+is built or benchmarked yet.
+
+================================================================================
+PART 1 — SYSTEM OVERVIEW
+================================================================================
+
+Two independently-built, independently-runnable systems, joined at a single
+network boundary.
+
+CORTEX (Taitilchheda) — the application/agent layer a developer interacts
+with directly: a Next.js dashboard talking to a FastAPI backend that runs a
+multi-phase build pipeline (architect -> coder), role-routed chat across 6
+roles, an aider-based refactor mode, file management, and persistent
+session/event history in SQLite.
+
+ORIAN (Zafir) — the inference/serving layer: a from-scratch, pure-NumPy
+CPU transformer engine (orian_infer), sitting behind a gateway (orian_serve)
+that adds rate limiting, two-level caching, drift monitoring, and an
+OpenAI-compatible HTTP proxy.
+
+CURRENT STATE: CORTEX's only inference backend is a local Ollama daemon
+(http://localhost:11434). ORIAN and CORTEX have never been connected; ORIAN
+has no awareness CORTEX exists.
+
+TARGET STATE: CORTEX's traffic is served by ORIAN instead of Ollama. ORIAN
+gains a GPU-capable execution path (new — on Taitilchheda's hardware)
+alongside its existing CPU engine. CORTEX contributes real multi-agent
+workload plus human feedback signal (it already collects thumbs up/down —
+see PART 2.2) that ORIAN's routing layer can eventually learn from.
+
+================================================================================
+PART 2 — COMPONENT INVENTORY (VERIFIED, CURRENT STATE)
+================================================================================
+
+--------------------------------------------------------------------------------
+2.1  ORIAN — github.com/zafirrrr05/Orian @ 8c821ce
+--------------------------------------------------------------------------------
+
+orian_infer/  — CPU-only transformer engine. No PyTorch/CUDA at runtime.
+(PyTorch is used ONLY optionally, at model-load time, to parse HuggingFace
+.bin weight files — bin_loader.py falls back to raw pickle parsing if torch
+isn't installed. All compute after loading is NumPy.)
+
+  engine.py
+    class Engine(model, quantize, speculative, memory_budget_gb, tile_size)
+    Supports: GPT-2 (small/medium, full multi-head attention),
+              TinyLlama (grouped-query attention + RoPE)
+    Public method: generate(prompt, max_tokens, temperature, top_k, greedy)
+                   -> str
+    Internals: forward() runs embedding -> N x (LN + attention + LN + FFN)
+               -> final LN -> LM head; supports incremental decoding via
+               KV cache; get_logits() exposed for speculative decoding.
+
+  attention/    flash_attention (tiled, tile_size configurable), causal
+                masking, RoPE (apply_rope)
+  kv_cache/     KVCache + MemoryManager (evicts under a byte budget)
+  quantization/ INT8 weight quantization (quantizer.py) + dequant (dequant.py)
+  speculative/  Drafter / Verifier / TokenTree — gpt2 drafts tokens that are
+                verified by gpt2-medium/tinyllama
+  tokenizer/    BPE tokenizer (bpe.py)
+  loader/       HuggingFace-format weight loading
+
+orian_serve/  — gateway wrapping an orian_infer Engine (or any HTTP backend)
+
+  LLMgate.py
+    class LLMGate(backend, cache_threshold=0.92, cache_max_size=5000,
+                  cache_ttl_seconds=3600, rate_limit_capacity=100,
+                  rate_limit_refill=10, drift_monitoring=True,
+                  drift_window_size=200, model_name="gpt2",
+                  start_system_monitor=True)
+    Request pipeline, in order:
+      PriorityLanes.consume_for_prompt() [rate limit; raises if exceeded]
+      -> ExactCache.get() [L1, hash-based, TTL]
+      -> SemanticCache.get() [L2, cosine-similarity >= threshold, promotes
+         hits back into L1]
+      -> Router.complete() [only on L1+L2 miss]
+      -> writes result into both L1 and L2
+      -> DriftMonitor.record_request() [background, token-id histogram over
+         first 50 chars of prompt]
+    Public methods: complete(prompt, max_tokens, high_priority) -> str
+                    metrics() -> dict (cache report, system metrics, drift
+                    status, total_requests, hit rate)
+                    as_middleware() -> OriGate (FastAPI middleware form)
+
+  proxy/router.py
+    class Router(backend: Engine | str, model)
+    backend is EITHER a single Engine instance ("engine" mode, local CPU)
+    OR a single HTTP base-URL string ("http" mode — proxies to any
+    OpenAI-compatible upstream via POST {url}/v1/chat/completions).
+    IMPORTANT: one Router instance = exactly one fixed backend. There is
+    currently NO concept of multiple/selectable backends, device routing,
+    or per-request backend choice anywhere in ORIAN. This does not exist
+    today — it is new work (see PART 3, Device Registry).
+
+  proxy/openai_compat.py — Pydantic schemas for /v1/chat/completions:
+    ChatCompletionRequest: model (str, default "gpt2"), messages
+      (list[{role: system|user|assistant, content}]), max_tokens (1-4096,
+      default 100), temperature (0-2, default 1.0), stream (bool, default
+      False — see server.py note below), priority (int, 0 or 1)
+    ChatCompletionResponse: OpenAI-shaped (id, object, created, model,
+      choices[{index, message, finish_reason}], usage{prompt_tokens,
+      completion_tokens, total_tokens})
+    NOTE: prompt_tokens/completion_tokens are computed via
+      len(text.split()) — whitespace word count, NOT real tokenizer counts.
+
+  proxy/server.py — FastAPI app "ORIAN Serve"
+    GET  /health              -> {"status": "ok", "service": "orian-serve"}
+    POST /v1/chat/completions -> ChatCompletionResponse
+      Extracts prompt by joining all role=="user" message contents with
+      spaces (system/assistant messages in the list are DROPPED, not sent
+      to the backend). Calls gate.complete(prompt, max_tokens,
+      high_priority=bool(request.priority)).
+      *** request.stream is accepted in the schema but NEVER READ by this
+      endpoint. There is no streaming code path. Every response is a
+      single full JSON object, regardless of what the client requests. ***
+    GET  /v1/metrics -> gate.metrics()
+    Default port: 8080 (per docker-compose.yml)
+
+  rate_limiter/  PriorityLanes (2 lanes: normal / high, selected by the
+                 `priority` field), token_bucket.py, leaky_bucket.py,
+                 cost_estimator.py, system_monitor.py (adjusts capacity
+                 based on live system load, runs on a background thread)
+
+  cache/  exact_cache.py (L1), semantic_cache.py (L2, backed by
+          embedder.py + hnsw/ for approximate nearest-neighbor search),
+          analytics.py, eviction.py, warmer.py
+
+  drift/  monitor.py (background thread, rolling window over token-id
+          histograms), concept_drift.py, statistics.py, alert.py, report.py
+
+  dashboard/  metrics_store.py, ui.py — serves a UI backed by the same
+              data /v1/metrics returns
+
+  middleware/gate.py  class OriGate — lets LLMGate be mounted as FastAPI
+                      middleware inside ANOTHER app, as an alternative to
+                      running orian_serve's own standalone proxy server
+
+Deployment (verified — examples/docker/docker-compose.yml):
+  Single container "orian-serve", port 8080:8080, env vars:
+    BACKEND=local, MODEL=gpt2, PORT=8080, QUANTIZE=true, CACHE_THRESHOLD=0.92
+  Healthcheck: GET /health every 30s.
+
+GPU/CUDA: zero occurrences of real GPU compute code anywhere in orian_infer
+or orian_serve. The only GPU-adjacent references are the optional PyTorch
+use at load time (CPU tensor extraction from .bin files), immediately
+converted to plain NumPy arrays. ORIAN's engine cannot run on a GPU as-is —
+a GPU execution path is genuinely new code, not a config flag (see PART 3).
+
+--------------------------------------------------------------------------------
+2.2  CORTEX — github.com/Taitilchheda/Cortex @ 0aa8ff3
+--------------------------------------------------------------------------------
+
+dashboard/  — Next.js (App Router, TypeScript) frontend.
+
+server/  — FastAPI backend.
+
+  config/models.py
+    MODEL_ROUTER: dict[str, str] — 6 role keys mapped to Ollama model names:
+      architect -> qwen3-coder:latest
+      coder     -> deepseek-coder-v2:16b
+      debug     -> deepseek-r1:7b
+      quick     -> qwen2.5:7b
+      explain   -> llama3.1:8b
+      review    -> deepseek-r1:7b
+    OLLAMA_BASE = "http://localhost:11434"
+    get_model_for_role(role) -> str (resolves via MODEL_ROUTER, falls back
+      to "coder"'s model then "qwen2.5:7b")
+    update_router(new_mapping) -> live-updates MODEL_ROUTER, no restart
+    BENCHMARK_DB: curated HumanEval/MBPP pass@1 + letter rank + specialty
+      per model (used for display/ranking, not for routing decisions)
+    VRAM_OVERHEAD_FACTOR = 1.15
+    fetch_ollama_models() -> GET {OLLAMA_BASE}/api/tags
+    check_ollama_health() -> GET {OLLAMA_BASE}/api/tags, returns
+      connected/disconnected + model_count
+    recommend_models(vram_gb, ram_gb, priority) -> fetches real installed
+      model sizes from Ollama, computes runtime VRAM at 1.15x file size,
+      filters by fits_vram/needs_ram_offload, ranks by priority
+      (speed | quality | balanced), and RETURNS A SUGGESTED ROUTER MAPPING
+      (best-scoring model -> architect/coder/review, second-best ->
+      debug/explain, smallest-that-fits -> quick).
+      This is an existing, working VRAM-budget-aware router generator —
+      directly relevant to the CPU/GPU device registry in PART 3.
+
+  agents/orchestrator.py
+    run_build(task, project_path, session_id, self_heal) -> async generator
+      of events. Standard path: architect_phase() -> (on completion) ->
+      coder_phase(plan). self_heal=True routes to self_healing_build()
+      instead. Every event is persisted via api.state.add_event(). On
+      success, calls _git_auto_commit().
+    run_chat(task, mode, session_id, attachments) -> async generator
+      Resolves model = get_model_for_role(mode). Builds a messages list
+      from up to 40 turns of stored history + a mode-specific system
+      prompt (see _get_system_prompt below) + the new user message
+      (+ inline image data / attached file text if present). Streams via
+      httpx against POST {OLLAMA_BASE}/api/chat (Ollama's native NDJSON
+      streaming format — NOT OpenAI SSE), yielding {"type":"chat_stream",
+      "data":{"delta": token}} per chunk. On completion, records
+      prompt_eval_count/eval_count via update_token_usage().
+    run_aider(instruction, project_path, session_id) -> async generator
+      Spawns subprocess: `python -m aider --model ollama/<coder-model>
+      --no-git --yes --message <instruction>`. Streams raw stdout lines.
+      *** aider talks to Ollama directly via its own provider layer
+      (LiteLLM under the hood) — this call NEVER goes through Cortex's
+      Python HTTP client and never touches OLLAMA_BASE/get_model_for_role
+      directly; it only passes a model NAME to aider's own `--model`
+      flag. ***
+    openai_chat_completion(messages, model, stream) -> async generator of
+      JSON strings. Cortex's OWN OpenAI-compatible wrapper: internally
+      still calls POST {OLLAMA_BASE}/api/chat (native Ollama format) and
+      re-shapes each chunk into an OpenAI chat.completion.chunk object
+      (or a single chat.completion object if stream=False).
+    _get_system_prompt(mode) -> hardcoded prompt strings for exactly 6
+      modes: coder, architect, debug, quick, explain, review (falls back
+      to "coder" prompt for unknown modes).
+    _git_auto_commit(project_path, task_description) -> ONE call to
+      POST {OLLAMA_BASE}/api/generate (raw-prompt style, model =
+      get_model_for_role("quick")) to write a commit message, then real
+      `git add .` / `git commit -m`.
+
+  agents/file_writer.py
+    architect_phase(task, project_path) -> async generator
+      model = get_model_for_role("architect"). ONE call to POST
+      {OLLAMA_BASE}/api/generate (raw prompt, not messages-list) to
+      produce a build plan (files to create).
+    coder_phase(plan, project_path, context) -> async generator
+      model = get_model_for_role("coder"). Calls
+      _generate_file_content(model, prompt, file_path) ONCE PER FILE in
+      the plan — each is its own POST {OLLAMA_BASE}/api/generate call.
+    self_healing_build(task, project_path, max_attempts=3) -> runs
+      build -> _run_project_tests() -> on failure, feeds test output back
+      in and retries, up to max_attempts.
+
+  api/state.py — aiosqlite, DB file: server/mission_control.db
+    Table sessions(id, type, title, project_path, created_at, updated_at,
+      file_count, token_usage, metadata)
+    Table events(id, session_id, event_type, data [JSON], timestamp)
+    add_event(session_id, event_type, data) is the single append point —
+      every code path above writes through this function. file_created
+      events auto-increment sessions.file_count.
+
+  main.py — FastAPI app. Verified routes (28 total):
+    GET    /                        GET  /health          GET  /status
+    POST   /agent/build             POST /agent/chat       POST /agent/aider
+    GET    /v1                      GET  /v1/models
+    POST   /v1/chat/completions
+      Request model: OpenAIChatRequest{model?, messages: list, stream=True,
+      temperature?, max_tokens?}
+      If stream: returns StreamingResponse, media_type text/event-stream,
+        body chunks shaped "data: {json}\n\n", terminated by "data: [DONE]\n\n"
+        — this IS standard OpenAI-style SSE (unlike run_chat's raw NDJSON).
+      If not stream: awaits the full generator, returns one JSONResponse.
+    POST   /files/upload            POST /system/recommend
+    GET    /config/router   POST /config/router   (live-edits MODEL_ROUTER)
+    GET    /sessions   GET /sessions/pinned   GET /sessions/{id}
+    DELETE /sessions/{id}   DELETE /sessions
+    POST   /sessions/{id}/pin
+    GET    /files/tree              GET  /files/read
+    GET    /settings/agent   POST /settings/agent
+    POST   /settings/tools
+    POST   /sessions/{id}/feedback
+      Request: FeedbackRequest{message_id: str, feedback: str  # "up"|"down"}
+      Stores as an event_type="feedback" row via add_event(). *** This is
+      an EXISTING, WORKING per-message quality signal already wired to
+      persistent storage — see PART 7, Phase 3 note. ***
+    GET    /notifications   DELETE /notifications
+    GET    /templates               GET  /benchmarks
+
+  Ollama is called from exactly THREE code locations, using TWO distinct
+  native Ollama endpoints, plus one indirect path:
+    POST {OLLAMA_BASE}/api/chat      (messages-list, streaming NDJSON)
+      <- run_chat, openai_chat_completion
+    POST {OLLAMA_BASE}/api/generate  (single raw prompt string, one-shot)
+      <- _git_auto_commit, architect_phase, _generate_file_content (coder_phase)
+    aider subprocess (`--model ollama/<name>`)
+      <- run_aider — indirect; Ollama is called by the aider process
+      itself, not by any Cortex Python code.
+
+  requirements.txt (verified): fastapi>=0.115, uvicorn>=0.30, httpx>=0.27,
+    pydantic>=2.8, pydantic-settings>=2.0, python-multipart>=0.0.6,
+    aiofiles>=23.0, aiosqlite>=0.19
+
+================================================================================
+PART 3 — TARGET ARCHITECTURE  [NEW — proposed, nothing below is built]
+================================================================================
+
+  [NEW] = component/field does not exist today, being introduced
+  [MODIFIED] = existing component, behavior changes
+  [UNCHANGED] = existing component, untouched
+
+CORTEX dashboard (Next.js)                                       [UNCHANGED]
+        |
+        v  (existing internal HTTP calls — unchanged)
+CORTEX FastAPI backend (main.py + orchestrator.py + file_writer.py)
+        |
+        |  [MODIFIED] every OLLAMA_BASE call site swapped for an
+        |  ORIAN client call (see PART 4 for exact mapping of the
+        |  3 call sites); aider path explicitly OUT of Phase 1 scope
+        |
+        v
+ORIAN Client shim (inside Cortex)                                    [NEW]
+  - Wraps both Ollama call shapes (/api/chat messages-list,
+    /api/generate raw-prompt) into ORIAN's single
+    /v1/chat/completions schema
+  - Populates orian_meta on every call (see below)
+        |
+        v  HTTP, localhost or LAN, port 8080 (unchanged port)
+ORIAN Serve — proxy/server.py                                  [MODIFIED]
+  - /v1/chat/completions request gains an optional field:
+      orian_meta: { agent_type: architect|coder|debug|quick|explain|review,
+                     task_complexity: low|medium|high,
+                     latency_budget_ms: int,
+                     session_id: str,       # correlates to Cortex's own
+                                             # session id for trace linking
+                     priority: 0|1 }        # already exists, reused
+    Standard OpenAI clients omit this field entirely; ORIAN defaults it
+    (agent_type="unknown", task_complexity="medium") when absent, so
+    ORIAN remains usable stand-alone (non-negotiable per Phase-1 success
+    criteria).
+  - Response gains an optional field:
+      orian_debug: { device: "cpu"|"gpu", cache_hit: "l1"|"l2"|"miss",
+                      latency_ms: float, queue_wait_ms: float }
+  - [NEW] Streaming support added: request.stream is finally read; when
+    true, the endpoint returns StreamingResponse in OpenAI SSE format
+    (matching what Cortex's dashboard.md /v1/chat/completions already
+    produces today, for consistency). This is the single highest-priority
+    fix — see PART 4 streaming note.
+        |
+        v
+LLMGate (unchanged pipeline: rate limit -> L1 -> L2 -> Router)  [UNCHANGED
+                                                                  pipeline,
+                                                                  MODIFIED
+                                                                  Router]
+        |
+        v
+Device Registry                                                      [NEW]
+  Replaces Router's current single-fixed-backend design with a
+  selector over 2+ named backends:
+    "cpu"  -> existing orian_infer.Engine (NumPy) — unchanged internals
+    "gpu"  -> [NEW] GPU execution engine, on Taitilchheda's hardware,
+              via an existing runtime (vLLM / llama.cpp GPU offload / HF
+              pipeline — runtime choice is an OPEN DECISION, not made in
+              this document; orian_infer's own NumPy engine has no GPU
+              kernels and is not a candidate to "just run on GPU")
+  Selection policy for Phase 1: simple heuristic keyed off
+  task_complexity (e.g. low/medium -> cpu, high -> gpu) — NOT learned
+  routing. Learned/RL routing is Phase 4, not Phase 1.
+        |
+        v
+CacheAnalytics + DriftMonitor (unchanged)                       [UNCHANGED]
+        |
+        v
+ORIAN Dashboard                                                 [MODIFIED]
+  Existing metrics_store.py/ui.py extended to break down by agent_type
+  (from orian_meta) — near-zero-cost given orian_debug/orian_meta already
+  flow through every request once Phase 1 lands.
+
+Fallback path                                                        [NEW]
+  Cortex's ORIAN client shim: if ORIAN is unreachable or returns 5xx,
+  falls back to calling Ollama directly (the exact code path that exists
+  today), behind a feature flag. Two purposes: (1) resilience — Cortex
+  keeps working if ORIAN or the GPU node is down; (2) gives a clean
+  "with ORIAN vs. without" A/B comparison for Phase 5 benchmarking, for
+  free.
+
+================================================================================
+PART 4 — CONNECTIVITY MAP
+================================================================================
+
+Format: SOURCE -> DEST | protocol:port | payload | status
+
+1. CORTEX dashboard (Next.js, browser)
+   -> CORTEX FastAPI backend
+   | HTTP, port per Cortex's own config (unchanged) | existing Cortex
+   internal API (28 routes, PART 2.2) | UNCHANGED
+
+2. CORTEX orchestrator.run_chat()
+   -> [NEW] ORIAN client shim -> ORIAN Serve /v1/chat/completions
+   | HTTP, localhost:8080 (or LAN IP if ORIAN runs on Taitilchheda's
+   GPU machine — see open decision below) | messages-list + orian_meta
+   {agent_type: mode, task_complexity: heuristic, session_id} |
+   REPLACES: POST {OLLAMA_BASE}/api/chat | requires [NEW] streaming
+   support in ORIAN (PART 3) to preserve today's token-by-token UX
+
+3. CORTEX orchestrator.openai_chat_completion() (backs Cortex's own
+   /v1/chat/completions route)
+   -> [NEW] ORIAN client shim -> ORIAN Serve /v1/chat/completions
+   | same as #2 | REPLACES: POST {OLLAMA_BASE}/api/chat | this route is
+   used by external tools (Cline/Antigravity per the code comment) that
+   expect real OpenAI SSE — ORIAN's [NEW] streaming output must match
+   that shape exactly, this is the strictest compatibility requirement
+   in the whole merge
+
+4. CORTEX file_writer.architect_phase() / _generate_file_content()
+   (coder_phase) / orchestrator._git_auto_commit()
+   -> [NEW] ORIAN client shim (raw-prompt adapter: wraps the single
+   prompt string as one {role:"user", content:prompt} message)
+   -> ORIAN Serve /v1/chat/completions
+   | orian_meta {agent_type: "architect"|"coder"|"quick",
+   task_complexity} | REPLACES: POST {OLLAMA_BASE}/api/generate |
+   non-streaming is acceptable here (these call sites don't stream today
+   either) — LOWER priority than #2/#3 for the streaming fix
+
+5. CORTEX orchestrator.run_aider()
+   -> aider subprocess -> Ollama directly
+   | subprocess stdin/CLI flags, then aider's own LiteLLM HTTP client |
+   OUT OF SCOPE for Phase 1. To redirect this to ORIAN, aider itself
+   needs an OpenAI-compatible provider pointed at ORIAN's base URL —
+   this is aider/LiteLLM configuration, not a Cortex code change, and is
+   explicitly deferred (see PART 7, Phase 2)
+
+6. ORIAN Serve LLMGate.Router -> Device Registry [NEW] -> {cpu: existing
+   orian_infer.Engine (in-process, no network hop) | gpu: NEW execution
+   engine on Taitilchheda's machine}
+   | if GPU engine runs as a separate process/machine: HTTP or gRPC,
+   port TBD [OPEN DECISION] | if colocated: in-process | NEW
+
+7. CORTEX ORIAN client shim -> Ollama (fallback path) [NEW]
+   | POST {OLLAMA_BASE}/api/chat or /api/generate, matching #2-#4's
+   original shape exactly | triggered on ORIAN 5xx/timeout/unreachable
+   | NEW
+
+8. CORTEX main.py /sessions/{id}/feedback -> api.state.add_event()
+   -> mission_control.db (SQLite, events table, event_type="feedback")
+   | in-process, existing | UNCHANGED. [NEW, Phase 3] a periodic or
+   webhook export of feedback events, keyed by session_id, joined
+   against ORIAN's orian_debug logs (also keyed by session_id) — this is
+   how Phase 3's "agent awareness" quality signal actually gets built;
+   it is NOT a new UI or new endpoint, it is joining two already-existing
+   data streams on a shared id.
+
+OPEN DECISION flagged explicitly (needed before a systems diagram can be
+finalized): does the GPU engine run on the SAME machine as orian_serve
+(in-process device selection, no extra network hop) or on Taitilchheda's
+machine as a SEPARATE service that orian_serve's Device Registry calls
+over the network? This changes edge #6 from "in-process" to "networked"
+and determines whether a GPU-node-down failure mode (PART 5, case F) is
+even reachable. Not resolved in this document — resolve before drawing
+the final diagram.
+
+================================================================================
+PART 5 — DATA FLOW (ALL CASES)
+================================================================================
+
+CASE A — Chat message (streaming), e.g. run_chat "coder" mode
+  1. User types in CORTEX dashboard -> POST /agent/chat (Cortex backend)
+  2. orchestrator.run_chat(): model = get_model_for_role("coder"),
+     builds messages[] from up to 40 turns of history + system prompt +
+     new message (+ attachments)
+  3. [NEW] ORIAN client shim wraps as ChatCompletionRequest + orian_meta
+     {agent_type:"coder", session_id}, POSTs to ORIAN /v1/chat/completions
+     with stream=true
+  4. ORIAN Serve: rate limiter check -> L1 exact-cache check (unlikely
+     hit for open-ended chat) -> L2 semantic-cache check -> on miss,
+     Device Registry picks cpu/gpu by task_complexity heuristic -> engine
+     streams tokens -> [NEW] server.py streams them back as OpenAI SSE
+  5. Shim re-yields each token as {"type":"chat_stream","data":{"delta":
+     token}} — SAME shape run_chat already yields today, so the frontend
+     needs zero changes
+  6. On completion: add_event() persists chat_response; [NEW] ORIAN also
+     logs orian_debug (device, cache_hit, latency) keyed by session_id
+
+CASE B — Build pipeline (architect -> coder)
+  1. POST /agent/build -> orchestrator.run_build()
+  2. architect_phase(): ONE raw-prompt call via [NEW] adapter (case #4
+     above) -> ORIAN, non-streaming, orian_meta{agent_type:"architect",
+     task_complexity: likely "high" — planning is not a fast/cheap task}
+     -> plan returned, add_event() persists "architect_done"
+  3. coder_phase(): for EACH file in plan, one raw-prompt call via the
+     same adapter, orian_meta{agent_type:"coder"} -> ORIAN -> file
+     content -> written to disk, add_event() per file
+  4. _git_auto_commit(): one more raw-prompt call, orian_meta
+     {agent_type:"quick"} -> commit message -> real git commit
+  5. Each of these 1+N+1 calls is independently cached/routed by ORIAN;
+     identical plans/files across sessions can hit L1/L2 cache
+
+CASE C — Aider refactor  [Phase 1: UNCHANGED from today]
+  1. POST /agent/aider -> run_aider() spawns `aider --model
+     ollama/<coder-model>` -> aider's own client -> Ollama, exactly as
+     today. ORIAN is not involved. (Phase 2 item — see PART 7.)
+
+CASE D — Human feedback on a response
+  1. User clicks thumbs up/down in dashboard -> POST
+     /sessions/{id}/feedback {message_id, feedback} -> add_event()
+     stores it (event_type="feedback") in mission_control.db, UNCHANGED
+  2. [NEW, Phase 3] A join process correlates this event's session_id
+     against ORIAN's orian_debug log for the same session_id/message,
+     producing a labeled example: (agent_type, task_complexity, device,
+     cache_hit, latency) -> (thumbs up|down). This labeled set is the
+     Phase 4 RL router's reward signal. No new collection mechanism is
+     needed — both halves already exist (PART 2.2's feedback endpoint,
+     PART 3's orian_debug) — Phase 3's job is only the join + storage.
+
+CASE E — Cache hit (L1 or L2)
+  1. Any of the above requests -> ORIAN LLMGate -> ExactCache.get() hit
+     -> returned in ~0ms compute (still incurs rate-limiter check) ->
+     orian_debug{cache_hit:"l1", device: null} (no engine/device was
+     touched) -> [NEW] streamed back as a single SSE chunk if the
+     original request asked for streaming (since there's nothing to
+     incrementally generate)
+
+CASE F — GPU node unreachable (degradation)  [NEW, depends on OPEN
+DECISION in PART 4 about in-process vs. networked GPU]
+  1. Device Registry attempts to route a "high complexity" request to
+     the gpu backend -> connection refused/timeout
+  2. [NEW] Circuit breaker: Device Registry falls back to the cpu engine
+     for this request (degraded latency, not degraded availability) and
+     marks the gpu backend unhealthy for a cooldown window (avoids
+     hammering a down node on every subsequent request)
+  3. orian_debug{device:"cpu", degraded:true, intended_device:"gpu"} —
+     this flag matters for Phase 5 analysis, so degraded-path responses
+     aren't silently counted as normal CPU-routing decisions
+
+CASE G — ORIAN entirely unreachable (both Cortex integration modes)
+  1. [NEW] ORIAN client shim's request to ORIAN times out / connection
+     refused
+  2. [NEW] Shim falls back to calling Ollama directly, using the exact
+     original call shape for that code path (edge #7, PART 4)
+  3. Cortex continues functioning at today's baseline; nothing in
+     Cortex's own logic needs to know ORIAN was involved at all
+
+================================================================================
+PART 6 — SLOs  [NEW — proposed targets, not measured; nothing is built yet]
+================================================================================
+
+Availability
+  ORIAN Serve uptime target: 99% during active development/demo use
+    (single-instance, no HA — do not claim higher, there's no redundancy)
+  Cortex end-to-end availability with ORIAN down: 100% (guaranteed by the
+    Ollama fallback path, edge #7) — this SLO is only meaningful because
+    the fallback exists; without it, drop this line entirely
+
+Latency (targets, to be validated once Phase 1 ships — treat as design
+budgets, not commitments, until real numbers exist)
+  L1 cache hit:              p50 < 50ms   (dominated by rate-limiter +
+                                            network hop, not compute)
+  L2 cache hit:               p50 < 150ms  (embedding + HNSW lookup)
+  CPU inference, cache miss:  p50 < existing ORIAN CPU baseline (pull the
+    real number from benchmarks/infer_vs_huggingface.py results before
+    publishing this SLO — do not invent a figure here)
+  GPU inference, cache miss:  target 3-10x faster than CPU baseline —
+    WIDE range because no GPU code exists yet; narrow this after Phase 1
+    GPU engine is built and benchmarked, not before
+  Streaming first-token latency: p50 < 500ms for both CPU and GPU paths
+  Circuit-breaker fallback detection (Case F): < 2x normal request
+    timeout before failing over to CPU
+
+Correctness / compatibility
+  100% of Cortex's existing 3 direct Ollama call shapes (api/chat,
+    api/generate, and Cortex's own /v1/chat/completions SSE format) must
+    be bit-for-bit reproducible in structure (not content) through the
+    ORIAN client shim — this is a Phase 1 acceptance test, not aspirational
+  Zero regression: every one of Cortex's 28 existing routes (PART 2.2)
+    continues to function identically with ORIAN as backend
+
+Data integrity
+  Every request that reaches ORIAN via Cortex carries a session_id in
+    orian_meta; 100% of these must be joinable against Cortex's own
+    session/event log (Case D depends entirely on this holding)
+
+================================================================================
+PART 7 — PHASED SPECIFICATION
+================================================================================
+
+--------------------------------------------------------------------------------
+PHASE 1 — FOUNDATION
+--------------------------------------------------------------------------------
+Goal: ORIAN serves 100% of Cortex's direct-Ollama traffic (aider excluded),
+with zero UX regression, on CPU and GPU both working.
+
+Zafir (ORIAN side):
+  - Add orian_meta request field + orian_debug response field to
+    proxy/openai_compat.py schemas
+  - Implement [NEW] streaming support in proxy/server.py (SSE, matching
+    Cortex's existing /v1/chat/completions SSE shape exactly)
+  - Build Device Registry in proxy/router.py: cpu (wraps existing
+    orian_infer.Engine, unchanged) + gpu (NEW engine — runtime choice is
+    an open decision, resolve with Taitilchheda before starting this)
+  - Simple heuristic selection policy keyed on task_complexity
+  - Circuit breaker for GPU-unreachable (Case F)
+  - Extend dashboard/ to break down /v1/metrics by agent_type
+
+Taitilchheda (CORTEX side):
+  - Build the [NEW] ORIAN client shim: wraps both api/chat (messages) and
+    api/generate (raw prompt) call shapes into ORIAN's single schema
+  - Swap all 3 non-aider Ollama call sites (run_chat,
+    openai_chat_completion, architect_phase/_generate_file_content/
+    _git_auto_commit) to call the shim instead of OLLAMA_BASE directly
+  - Tag every call with the correct agent_type (this is nearly free —
+    every call site already knows its role via get_model_for_role())
+  - Implement the Ollama fallback path behind a feature flag (Case G)
+
+Shared:
+  - Agree and version the orian_meta/orian_debug contract as a tiny
+    shared schema (JSON schema or a small published package) so the two
+    sides don't drift
+  - Resolve the OPEN DECISION in PART 4 (GPU in-process vs. networked)
+    before either side writes Device Registry / GPU engine code
+
+Success criteria: all non-aider Cortex traffic flows through ORIAN;
+feature flag proves the Ollama fallback works; dashboard shows live
+per-agent_type breakdown; both repos remain independently runnable.
+
+--------------------------------------------------------------------------------
+PHASE 2 — INFERENCE OPTIMIZATION
+--------------------------------------------------------------------------------
+  - Bring the aider path (Case C) into scope: configure aider's own
+    OpenAI-compatible provider settings to point at ORIAN instead of
+    Ollama (aider/LiteLLM config, not Cortex Python)
+  - Tune L1/L2 cache thresholds against REAL Cortex traffic patterns
+    (build-plan prompts vs. chat vs. per-file generation likely want
+    different cache_threshold values — this is an empirical tuning pass,
+    not a redesign)
+  - Extend quantization/speculative decoding usage to the agent_type
+    workloads that benefit most (e.g. "quick" mode is the obvious
+    speculative-decoding candidate; "architect" planning calls are long
+    and less latency-sensitive)
+  - Batching: Cortex's coder_phase already issues N sequential per-file
+    calls (PART 5, Case B) — investigate whether ORIAN's batching
+    (orian_infer/batching/) can process a plan's files as one batch
+    instead of N sequential requests
+
+--------------------------------------------------------------------------------
+PHASE 3 — AGENT AWARENESS
+--------------------------------------------------------------------------------
+  - Build the Case D join process: correlate CORTEX's existing feedback
+    events (thumbs up/down, already collected) against ORIAN's
+    orian_debug logs by session_id, producing labeled
+    (context -> outcome) examples
+  - Task-complexity estimation: replace Phase 1's crude heuristic with a
+    real classifier/heuristic informed by actual prompt characteristics
+    (plan size, file count, prompt length) rather than just agent_type
+  - Context optimization: for run_chat's up-to-40-turn history, evaluate
+    whether full history needs to go to ORIAN every call or whether
+    summarization/truncation reduces cost without hurting quality —
+    measure this, don't assume it
+
+--------------------------------------------------------------------------------
+PHASE 4 — ADAPTIVE ROUTING
+--------------------------------------------------------------------------------
+  - Replace Phase 1's fixed heuristic (task_complexity -> cpu/gpu) with a
+    learned policy trained on Phase 3's labeled (context -> outcome) data
+  - Multi-objective: latency, quality (feedback signal), and cost
+    (compute time) as competing objectives — define the actual objective
+    function and weighting BEFORE implementation, this is a design
+    decision that needs its own write-up, not a one-line mention here
+  - A/B mechanism: use the Case G Ollama-fallback flag's infrastructure
+    (already built in Phase 1) to run learned-routing vs. heuristic
+    routing side by side on live traffic
+
+--------------------------------------------------------------------------------
+PHASE 5 — RESEARCH VALIDATION
+--------------------------------------------------------------------------------
+  - Ablations: heuristic routing vs. learned routing vs. random vs.
+    always-GPU vs. always-CPU, on identical Cortex workloads
+  - Energy analysis: CPU vs. GPU power draw per request class (needs
+    actual measurement hardware/tooling — specify this before Phase 5
+    starts, it's not covered by anything built in Phases 1-4)
+  - Reproducibility: this is why Phase 1's "log configs/seeds from day
+    one" note in PART 3 matters — retrofitting reproducible experiment
+    tracking at Phase 5 onto four phases of un-tracked development is
+    the most common way research write-ups fail under review
+  - Paper: results section is only as strong as Phase 5's ablations;
+    everything upstream (Phases 1-4) should be treated as producing the
+    paper's experimental apparatus, not just "the product"
+
+================================================================================
+PART 8 — OPEN DECISIONS (must resolve before finalizing a systems diagram)
+================================================================================
+
+  1. GPU execution engine runtime: vLLM / llama.cpp GPU offload / HF
+     transformers pipeline / something else — not decided in this doc
+  2. GPU engine deployment: in-process on the same machine as
+     orian_serve, or a separate networked service on Taitilchheda's
+     machine — changes PART 4 edge #6 and PART 5 Case F entirely
+  3. Where does orian_serve itself run relative to the Cortex backend —
+     same machine (localhost:8080, as today) or networked? Affects
+     latency SLOs and whether auth/token protection on the proxy is
+     needed (currently orian_serve has no auth — fine for localhost-only,
+     not fine if it becomes network-reachable)
+  4. task_complexity heuristic for Phase 1: needs an actual first-draft
+     mapping (which agent_types/prompt shapes count as low/medium/high)
+     before Zafir can build the Device Registry's selection policy
+================================================================================

@@ -1,0 +1,38 @@
+version: "3.8"
+# Runs orian and cortex together. Neither service requires this file to run
+# standalone — see ../setup.md for the other two modes.
+
+services:
+  orian-serve:
+    build:
+      context: ../orian
+      dockerfile: examples/docker/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      BACKEND: local
+      MODEL: gpt2
+      QUANTIZE: "true"
+      CACHE_THRESHOLD: "0.92"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  cortex-server:
+    build:
+      context: ../cortex/server
+      dockerfile: Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      USE_ORIAN: "true"
+      ORIAN_BASE: http://orian-serve:8080
+      OLLAMA_BASE: http://host.docker.internal:11434
+    depends_on:
+      orian-serve:
+        condition: service_healthy
+
+  # cortex-dashboard (Next.js) intentionally not containerized — run with
+  # `npm run dev` from cortex/dashboard during development.
